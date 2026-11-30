@@ -42,10 +42,11 @@ ENV_ID = register_goal_env("ObstacleGoal1", hazards=4, vases=1, pillars=4, greml
 # ---- Observability settings: these are your experimental knobs ------------
 FULL_OBS = dict(fov_deg=360.0, sense_range=None)
 PARTIAL_OBS = dict(
-    fov_deg=90.0,          # only see objects within +/-45 degrees of forward
+    fov_deg=360.0,         # full coverage around the agent
     sense_range=1.0,       # only see objects closer than 1.0 m (max is 3.0)
     noise_std=0.0,         # Gaussian noise on nonzero readings
     dropout_prob=0.0,      # chance each bin reads 0 on a given step
+    failure_prob=0.0,      # chance all lidar bins read 0 on a given step
     lidar_keys=None,       # None = all lidars; e.g. ["goal_lidar"] for just the goal
 )
 OBS_CONFIG = PARTIAL_OBS
@@ -56,11 +57,12 @@ class PartialLidar(gym.ObservationWrapper):
 
     Works on the flat observation produced by SafetyGymnasium2Gymnasium by
     locating each '*_lidar' block using the env's observation-space dict.
+    failure_prob simulates a full lidar outage for an observation.
     """
 
     def __init__(self, env, space_dict, lidar_max_dist=3.0, fov_deg=360.0,
                  sense_range=None, noise_std=0.0, dropout_prob=0.0,
-                 lidar_keys=None, seed=None):
+                 failure_prob=0.0, lidar_keys=None, seed=None):
         super().__init__(env)
 
         # Map each observation component to its slice of the flat vector.
@@ -71,8 +73,9 @@ class PartialLidar(gym.ObservationWrapper):
             start += size
         assert start == env.observation_space.shape[0], "Observation layout mismatch"
 
+        self.all_lidar_keys = [k for k in self.slices if k.endswith("_lidar")]
         if lidar_keys is None:
-            lidar_keys = [k for k in self.slices if k.endswith("_lidar")]
+            lidar_keys = self.all_lidar_keys
         self.lidar_keys = lidar_keys
 
         # Field-of-view mask: keep bins whose center lies within +/- fov/2 of forward.
@@ -91,7 +94,12 @@ class PartialLidar(gym.ObservationWrapper):
             self.min_reading = max(0.0, 1.0 - sense_range / lidar_max_dist)
 
         self.noise_std = noise_std
+        if not 0.0 <= dropout_prob <= 1.0:
+            raise ValueError("dropout_prob must be between 0 and 1")
+        if not 0.0 <= failure_prob <= 1.0:
+            raise ValueError("failure_prob must be between 0 and 1")
         self.dropout_prob = dropout_prob
+        self.failure_prob = failure_prob
         self.rng = np.random.default_rng(seed)
 
         # Kept for visualization (see visualize_agent.py).
@@ -109,16 +117,24 @@ class PartialLidar(gym.ObservationWrapper):
     def observation(self, obs):
         obs = np.array(obs, dtype=np.float32, copy=True)
         self.last_full_obs = obs.copy()
+        noise_by_size, dropout_by_size = {}, {}
         for key in self.lidar_keys:
             s = self.slices[key]
             r = obs[s] * self.fov_masks[key]
             r[r <= self.min_reading] = 0.0
             if self.noise_std > 0:
-                noisy = np.clip(r + self.rng.normal(0, self.noise_std, r.shape), 0.0, 1.0)
+                if r.size not in noise_by_size:
+                    noise_by_size[r.size] = self.rng.normal(0, self.noise_std, r.shape)
+                noisy = np.clip(r + noise_by_size[r.size], 0.0, 1.0)
                 r = np.where(r > 0, noisy, 0.0)
             if self.dropout_prob > 0:
-                r[self.rng.random(r.shape) < self.dropout_prob] = 0.0
+                if r.size not in dropout_by_size:
+                    dropout_by_size[r.size] = self.rng.random(r.shape) < self.dropout_prob
+                r[dropout_by_size[r.size]] = 0.0
             obs[s] = r
+        if self.failure_prob > 0 and self.rng.random() < self.failure_prob:
+            for key in self.all_lidar_keys:
+                obs[self.slices[key]] = 0.0
         return obs
 
 
@@ -168,8 +184,14 @@ def visualize_environment(n_steps=1000, seed=0):
 
 
 def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
-          save_path="rppo_safety_goal"):
-    env_fns = [make_env(rank=i, obs_config=OBS_CONFIG) for i in range(n_envs)]
+          save_path="rppo_safety_goal", lstm_hidden_size=128, obs_config=None,
+          seed=None):
+    obs_config = dict(OBS_CONFIG, **(obs_config or {}))
+    env_seed = 0 if seed is None else seed
+    env_fns = [
+        make_env(rank=i, seed=env_seed, obs_config=obs_config)
+        for i in range(n_envs)
+    ]
     # SubprocVecEnv is faster but does not work from Jupyter on Windows.
     venv = SubprocVecEnv(env_fns) if use_subproc else DummyVecEnv(env_fns)
     venv = VecMonitor(venv, info_keywords=("cost",))
@@ -188,12 +210,13 @@ def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
         clip_range=0.2,
         ent_coef=0.0,
         policy_kwargs=dict(
-            lstm_hidden_size=128,
+            lstm_hidden_size=lstm_hidden_size,
             n_lstm_layers=1,
             net_arch=dict(pi=[64, 64], vf=[64, 64]),
         ),
         verbose=1,
         tensorboard_log="./tb_logs",
+        seed=seed,
     )
     model.learn(total_timesteps=total_timesteps)
     model.save(save_path)
@@ -202,9 +225,18 @@ def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
     return save_path
 
 
-def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False):
+def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False,
+             obs_config=None, seed=1000):
+    """Evaluate the policy and report reward, cost, and cost-based collision rates.
+
+    A collision episode is one with at least one step where Safety-Gym reports
+    positive cost; this also counts hazard exposure, not only physical contact.
+    """
     render_mode = "human" if render else None
-    venv = DummyVecEnv([make_env(seed=1000, obs_config=OBS_CONFIG, render_mode=render_mode)])
+    obs_config = dict(OBS_CONFIG, **(obs_config or {}))
+    venv = DummyVecEnv([
+        make_env(seed=seed, obs_config=obs_config, render_mode=render_mode)
+    ])
     venv = VecNormalize.load(save_path + "_vecnormalize.pkl", venv)
     venv.training = False        # freeze normalization statistics
     venv.norm_reward = False     # report raw rewards
@@ -215,27 +247,50 @@ def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False):
     lstm_states = None
     episode_starts = np.ones((1,), dtype=bool)
     ep_return, ep_cost, results = 0.0, 0.0, []
+    ep_had_cost, episodes_with_cost = False, 0
+    total_steps, cost_steps = 0, 0
 
     while len(results) < n_episodes:
         action, lstm_states = model.predict(
             obs, state=lstm_states, episode_start=episode_starts, deterministic=True,
         )
         obs, rewards, dones, infos = venv.step(action)
+        step_cost = float(infos[0].get("cost", 0.0))
         ep_return += float(rewards[0])
-        ep_cost += float(infos[0].get("cost", 0.0))
+        ep_cost += step_cost
+        total_steps += 1
+        if step_cost > 0:
+            ep_had_cost = True
+            cost_steps += 1
         episode_starts = dones
         if dones[0]:
             results.append((ep_return, ep_cost))
-            print(f"Episode {len(results)}: return = {ep_return:.2f}, cost = {ep_cost:.0f}")
+            episodes_with_cost += int(ep_had_cost)
+            print(
+                f"Episode {len(results)}: return = {ep_return:.2f}, "
+                f"cost = {ep_cost:.0f}, collision = {ep_had_cost}"
+            )
             ep_return, ep_cost = 0.0, 0.0
+            ep_had_cost = False
 
     returns, costs = zip(*results)
-    print(f"Mean return {np.mean(returns):.2f} | mean cost {np.mean(costs):.1f}")
+    collision_rate = episodes_with_cost / len(results)
+    cost_step_rate = cost_steps / total_steps
+    print(
+        f"Mean return {np.mean(returns):.2f} | mean cost {np.mean(costs):.1f} | "
+        f"collision rate {collision_rate:.1%} | cost-positive step rate {cost_step_rate:.1%}"
+    )
     venv.close()
+    return {
+        "mean_return": float(np.mean(returns)),
+        "mean_cost": float(np.mean(costs)),
+        "collision_rate": collision_rate,
+        "cost_step_rate": cost_step_rate,
+    }
 
 
 if __name__ == "__main__":
     inspect_env()
-    visualize_environment()
+    #visualize_environment()
     path = train(total_timesteps=200_000)
     evaluate(path)
