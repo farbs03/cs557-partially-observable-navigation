@@ -14,7 +14,8 @@ Usage:
         pillars=2,
         pillar_positions=[(0.0, -1.0), (0.5, -1.0)],
     )
-    env = safety_gymnasium.make(env_id)      # -> "SafetyPointFixedGoal1-v0"
+    env_id = register_goal_env("SeededGoal1", hazards=8, seed=42)
+    env = safety_gymnasium.make(env_id)      # -> "SafetyPointSeededGoal1-v0"
 
 Call register_goal_env at module level (not inside `if __name__ == "__main__"`),
 so the environment is also registered in SubprocVecEnv worker processes.
@@ -86,6 +87,7 @@ def register_goal_env(
     lidar_max_dist=3.0,
     lidar_type="pseudo",      # "pseudo" (sees through objects) or "natural" (ray casting)
     max_episode_steps=1000,
+    seed=None,
     hazard_positions=None,
     vase_positions=None,
     pillar_positions=None,
@@ -97,6 +99,8 @@ def register_goal_env(
     Each positions argument is a sequence of (x, y) coordinates. Its length
     cannot exceed the corresponding object count; remaining objects are placed
     randomly within the arena.
+    If `seed` is provided, randomly placed objects use the same layout on every
+    reset. If it is None, the environment's reset seed controls layout sampling.
     """
     assert name[0].isupper() and name[-1].isdigit(), "name must look like 'DenseGoal1'"
     hazard_positions = _validate_positions("hazard", hazard_positions, hazards)
@@ -127,6 +131,11 @@ def register_goal_env(
             self.lidar_conf.num_bins = lidar_bins
             self.lidar_conf.max_dist = lidar_max_dist
             self.lidar_conf.type = lidar_type
+
+        def reset(self):
+            if seed is not None:
+                self.random_generator.set_random_seed(seed)
+            super().reset()
 
     CustomGoal.__name__ = CustomGoal.__qualname__ = class_name
     setattr(tasks, class_name, CustomGoal)

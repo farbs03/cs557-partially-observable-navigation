@@ -35,7 +35,7 @@ from custom_goal_env import register_goal_env
 
 # ENV_ID = "SafetyPointGoal1-v0"   # Point agent, goal + 8 hazards + 1 vase
 # Custom layout (registered at import time so subprocess workers see it too):
-pillar_pos=[(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (0.0, 1.5), (-1.5, 0.0), (1.5, 0.0), (0.0, -1.5)]
+#pillar_pos=[(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (0.0, 1.5), (-1.5, 0.0), (1.5, 0.0), (0.0, -1.5)]
 ENV_ID = register_goal_env("ObstacleGoal1", hazards=4, vases=1, pillars=4, gremlins=1,
                            extents=2.0, lidar_bins=16, lidar_type="pseudo")
 
@@ -243,6 +243,8 @@ def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False,
 
     model = RecurrentPPO.load(save_path, env=venv)
 
+    episode_index = 0
+    venv.seed(seed + episode_index)
     obs = venv.reset()
     lstm_states = None
     episode_starts = np.ones((1,), dtype=bool)
@@ -272,6 +274,12 @@ def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False,
             )
             ep_return, ep_cost = 0.0, 0.0
             ep_had_cost = False
+            episode_index += 1
+            if episode_index < n_episodes:
+                # VecEnv auto-resets without a seed when an episode ends.
+                venv.seed(seed + episode_index)
+                obs = venv.reset()
+                episode_starts = np.ones((1,), dtype=bool)
 
     returns, costs = zip(*results)
     collision_rate = episodes_with_cost / len(results)
