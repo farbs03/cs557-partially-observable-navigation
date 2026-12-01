@@ -264,10 +264,10 @@ def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
 
 def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
              obs_config=None, seed=1000, layout_seed=None):
-    """Evaluate the policy and report reward, cost, and cost-based collision rates.
+    """Evaluate the policy and report reward, safety costs, and collision rates.
 
-    A collision episode is one with at least one step where Safety-Gym reports
-    positive cost; this also counts hazard exposure, not only physical contact.
+    A collision episode has at least one agent-pillar contact. Cost metrics
+    still report all Safety-Gymnasium costs separately.
     """
     render_mode = "human" if render else None
     obs_config = dict(OBS_CONFIG, **(obs_config or {}))
@@ -288,7 +288,7 @@ def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
     lstm_states = None
     episode_starts = np.ones((1,), dtype=bool)
     ep_return, ep_cost, results = 0.0, 0.0, []
-    ep_had_cost, episodes_with_cost = False, 0
+    ep_had_collision, episodes_with_collision = False, 0
     total_steps, cost_steps = 0, 0
 
     while len(results) < n_episodes:
@@ -297,22 +297,25 @@ def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
         )
         obs, rewards, dones, infos = venv.step(action)
         step_cost = float(infos[0].get("cost", 0.0))
+        #TODO: needs to be adjusted for when other objects types are introduced
+        step_collision = float(infos[0]["cost_pillars"]) > 0
         ep_return += float(rewards[0])
         ep_cost += step_cost
         total_steps += 1
         if step_cost > 0:
-            ep_had_cost = True
             cost_steps += 1
+        if step_collision:
+            ep_had_collision = True
         episode_starts = dones
         if dones[0]:
             results.append((ep_return, ep_cost))
-            episodes_with_cost += int(ep_had_cost)
+            episodes_with_collision += int(ep_had_collision)
             print(
                 f"Episode {len(results)}: return = {ep_return:.2f}, "
-                f"cost = {ep_cost:.0f}, collision = {ep_had_cost}"
+                f"cost = {ep_cost:.0f}, collision = {ep_had_collision}"
             )
             ep_return, ep_cost = 0.0, 0.0
-            ep_had_cost = False
+            ep_had_collision = False
             episode_index += 1
             if episode_index < n_episodes:
                 # VecEnv auto-resets without a seed when an episode ends.
@@ -321,7 +324,7 @@ def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
                 episode_starts = np.ones((1,), dtype=bool)
 
     returns, costs = zip(*results)
-    collision_rate = episodes_with_cost / len(results)
+    collision_rate = episodes_with_collision / len(results)
     cost_step_rate = cost_steps / total_steps
     print(
         f"Mean return {np.mean(returns):.2f} | mean cost {np.mean(costs):.1f} | "
