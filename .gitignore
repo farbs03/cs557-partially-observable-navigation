@@ -5,3 +5,6 @@ tensorboard_logs
 *.pyc
 /tb_logs
 /models
+runs
+logs
+tb_logs

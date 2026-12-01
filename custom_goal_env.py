@@ -32,14 +32,65 @@ position are placed randomly.
 """
 
 import math
+import re
+import types
 
 import gymnasium
+import mujoco
 import safety_gymnasium
+import safety_gymnasium.world as _sg_world
 from safety_gymnasium import tasks
 from safety_gymnasium.assets.free_geoms import Vases
 from safety_gymnasium.assets.geoms import Hazards, Pillars
 from safety_gymnasium.assets.mocaps import Gremlins
 from safety_gymnasium.tasks.safe_navigation.goal.goal_level0 import GoalLevel0
+
+
+# ---- Speed-up: skip the HD skybox when compiling the MuJoCo model ----------
+# Safety-Gymnasium rebuilds the MuJoCo model from XML on every reset and every
+# time a new goal is sampled. The XML includes a skybox made of six HD PNGs, and
+# decoding them takes ~0.7 s per rebuild (more than simulating a whole
+# 1000-step episode) and ~180 MB per env. The skybox is purely visual, so
+# stripping it changes nothing about physics or observations.
+# Set STRIP_SKYBOX = False before creating envs to keep it for nicer renders.
+#
+# The XML also sets njmax=3000 / nconmax=1000, which makes MuJoCo preallocate a
+# ~450 MB arena per env (sized for complex robots). A Point robot among pillars
+# needs a tiny fraction of that; shrinking it lets many runs share the RAM.
+# If the limits were ever exceeded MuJoCo would warn (see check_mujoco_warnings).
+STRIP_SKYBOX = True
+MJ_NJMAX, MJ_NCONMAX = 500, 200
+_SKYBOX_RE = re.compile(r'<texture[^>]*type="skybox"[^>]*?(?:/>|>\s*</texture>)')
+_SIZE_RE = re.compile(r'<size njmax="\d+" nconmax="\d+"')
+
+
+class _MjModelNoSkybox:
+    @staticmethod
+    def from_xml_string(xml, *args, **kwargs):
+        if STRIP_SKYBOX:
+            xml = _SKYBOX_RE.sub("", xml)
+        if MJ_NJMAX:
+            xml = _SIZE_RE.sub(f'<size njmax="{MJ_NJMAX}" nconmax="{MJ_NCONMAX}"', xml)
+        return mujoco.MjModel.from_xml_string(xml, *args, **kwargs)
+
+
+def check_mujoco_warnings(data):
+    """Return {warning_name: count} for contact/constraint buffer overflows."""
+    names = {"CONTACTFULL": mujoco.mjtWarning.mjWARN_CONTACTFULL,
+             "CNSTRFULL": mujoco.mjtWarning.mjWARN_CNSTRFULL,
+             "BADQACC": mujoco.mjtWarning.mjWARN_BADQACC}
+    return {k: int(data.warning[int(v)].number) for k, v in names.items()}
+
+
+class _MujocoProxy(types.ModuleType):
+    """Stands in for `mujoco` inside safety_gymnasium.world only."""
+    MjModel = _MjModelNoSkybox
+
+    def __getattr__(self, name):
+        return getattr(mujoco, name)
+
+
+_sg_world.mujoco = _MujocoProxy("mujoco")
 
 
 def _validate_positions(object_name, positions, count):

@@ -22,10 +22,17 @@ Lidar encoding ("pseudo" lidar, the default):
       partial reading because of aliasing.
 """
 
+import csv
+import json
+import os
+
 import numpy as np
 import gymnasium as gym
 import safety_gymnasium
+import torch
 from safety_gymnasium.wrappers import SafetyGymnasium2Gymnasium
+from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
 from stable_baselines3.common.vec_env import (
     DummyVecEnv, SubprocVecEnv, VecMonitor, VecNormalize,
 )
@@ -44,6 +51,9 @@ PARTIAL_OBS = dict(
     lidar_keys=None,       # None = all lidars; e.g. ["goal_lidar"] for just the goal
 )
 OBS_CONFIG = PARTIAL_OBS
+
+# "rppo" = LSTM policy (has memory), "ppo" = feed-forward MLP baseline (no memory).
+ALGOS = {"rppo": RecurrentPPO, "ppo": PPO}
 
 # Cost is an indicator per obstacle category, so this penalizes each active
 # category once per step. The small step penalty favors reaching goals sooner.
@@ -219,9 +229,51 @@ def visualize_environment(n_steps=1000, seed=0):
         env.close()
 
 
+class EpisodeMetricsCallback(BaseCallback):
+    """Log per-episode safety and task metrics to TensorBoard during training.
+
+    VecMonitor's info_keywords only keeps the value from an episode's last step,
+    so cost and goals are summed here instead and logged when each episode ends.
+    """
+
+    def _on_training_start(self):
+        n = self.training_env.num_envs
+        self.ep_cost = np.zeros(n)
+        self.ep_contact_steps = np.zeros(n)
+        self.ep_goals = np.zeros(n)
+
+    def _on_step(self):
+        infos, dones = self.locals["infos"], self.locals["dones"]
+        for i, info in enumerate(infos):
+            cost = float(info.get("cost", 0.0))
+            self.ep_cost[i] += cost
+            self.ep_contact_steps[i] += cost > 0
+            self.ep_goals[i] += bool(info.get("goal_met", False))
+            if dones[i]:
+                self.logger.record_mean("episode/cost", self.ep_cost[i])
+                self.logger.record_mean("episode/contact_steps", self.ep_contact_steps[i])
+                self.logger.record_mean("episode/collision", float(self.ep_contact_steps[i] > 0))
+                self.logger.record_mean("episode/goals", self.ep_goals[i])
+                self.ep_cost[i] = self.ep_contact_steps[i] = self.ep_goals[i] = 0.0
+        return True
+
+
 def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
           save_path="rppo_safety_goal_shaped", lstm_hidden_size=128, obs_config=None,
-          seed=None, layout_seed=None):
+          seed=None, layout_seed=None, algo="rppo", device="cpu", threads=1,
+          n_epochs=10, batch_size=1024, run_name=None, tensorboard_log="./tb_logs",
+          checkpoint_freq=250_000, meta=None):
+    """Train an agent and save it to save_path (+ _vecnormalize.pkl, + _meta.json).
+
+    algo: "rppo" (RecurrentPPO, LSTM) or "ppo" (PPO, MLP). Both use identical
+    rollout/update hyperparameters so they differ only in having memory.
+    threads: torch CPU threads. 1 is fastest when running several trainings at
+    once; small networks gain little from more threads.
+    """
+    if algo not in ALGOS:
+        raise ValueError(f"algo must be one of {list(ALGOS)}")
+    if threads:
+        torch.set_num_threads(threads)
     obs_config = dict(OBS_CONFIG, **(obs_config or {}))
     env_seed = 0 if seed is None else seed
     task_seed = env_seed if layout_seed is None else layout_seed
@@ -231,112 +283,269 @@ def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
     ]
     # SubprocVecEnv is faster but does not work from Jupyter on Windows.
     venv = SubprocVecEnv(env_fns) if use_subproc else DummyVecEnv(env_fns)
-    venv = VecMonitor(venv, info_keywords=("cost",))
+    venv = VecMonitor(venv)
     # Accelerometer etc. have very different scales from lidar; normalize.
     venv = VecNormalize(venv, norm_obs=True, norm_reward=True, clip_obs=10.0)
 
-    model = RecurrentPPO(
-        "MlpLstmPolicy",
+    if algo == "rppo":
+        policy = "MlpLstmPolicy"
+        policy_kwargs = dict(
+            lstm_hidden_size=lstm_hidden_size,
+            n_lstm_layers=1,
+            net_arch=dict(pi=[64, 64], vf=[64, 64]),
+        )
+    else:
+        policy = "MlpPolicy"
+        policy_kwargs = dict(net_arch=dict(pi=[64, 64], vf=[64, 64]))
+
+    model = ALGOS[algo](
+        policy,
         venv,
         n_steps=512,
-        batch_size=1024,
-        n_epochs=10,
+        batch_size=batch_size,
+        n_epochs=n_epochs,
         learning_rate=3e-4,
         gamma=0.99,
         gae_lambda=0.95,
         clip_range=0.2,
         ent_coef=0.0,
-        policy_kwargs=dict(
-            lstm_hidden_size=lstm_hidden_size,
-            n_lstm_layers=1,
-            net_arch=dict(pi=[64, 64], vf=[64, 64]),
-        ),
+        policy_kwargs=policy_kwargs,
         verbose=1,
-        tensorboard_log="./tb_logs",
+        tensorboard_log=tensorboard_log,
         seed=seed,
+        device=device,
     )
-    model.learn(total_timesteps=total_timesteps)
+
+    save_dir = os.path.dirname(save_path)
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+    callbacks: list[BaseCallback] = [EpisodeMetricsCallback()]
+    if checkpoint_freq:
+        callbacks.append(CheckpointCallback(
+            save_freq=max(checkpoint_freq // n_envs, 1),   # counted in vec-env steps
+            save_path=os.path.join(save_dir or ".", "checkpoints"),
+            name_prefix=os.path.basename(save_path),
+            save_vecnormalize=True,
+        ))
+
+    model.learn(total_timesteps=total_timesteps, callback=callbacks,
+                tb_log_name=run_name or algo)
     model.save(save_path)
     venv.save(save_path + "_vecnormalize.pkl")
     venv.close()
+
+    run_meta = dict(
+        run_name=run_name, algo=algo, obs_config=obs_config, seed=env_seed,
+        layout_seed=task_seed, total_timesteps=total_timesteps, n_envs=n_envs,
+        n_epochs=n_epochs, batch_size=batch_size, lstm_hidden_size=lstm_hidden_size,
+        reward_config=REWARD_CONFIG, **(meta or {}),
+    )
+    with open(save_path + "_meta.json", "w") as f:
+        json.dump(run_meta, f, indent=2)
     return save_path
 
 
-def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
-             obs_config=None, seed=1000, layout_seed=None):
-    """Evaluate the policy and report reward, safety costs, and collision rates.
+def load_meta(save_path):
+    """Return the metadata saved by train(), or {} for older models."""
+    try:
+        with open(save_path + "_meta.json") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
 
-    A collision episode has at least one agent-pillar contact. Cost metrics
-    still report all Safety-Gymnasium costs separately.
-    """
-    render_mode = "human" if render else None
-    obs_config = dict(OBS_CONFIG, **(obs_config or {}))
-    task_seed = seed if layout_seed is None else layout_seed
-    venv = DummyVecEnv([
-        make_env(seed=seed, layout_seed=task_seed, obs_config=obs_config,
-                 render_mode=render_mode)
-    ])
-    venv = VecNormalize.load(save_path + "_vecnormalize.pkl", venv)
-    venv.training = False        # freeze normalization statistics
-    venv.norm_reward = False     # report raw rewards
 
-    model = RecurrentPPO.load(save_path, env=venv)
+SENSOR_NOISE_KEYS = ("noise_std", "dropout_prob", "failure_prob")
+HELDOUT_LAYOUT_SEED = 10_000   # held-out maps use layout seeds 10000, 10001, ...
 
-    episode_index = 0
-    venv.seed(seed + episode_index)
+
+def _is_stochastic(obs_config):
+    """True if the lidar corruption makes episodes differ on a fixed map."""
+    return any(obs_config.get(k, 0.0) > 0 for k in SENSOR_NOISE_KEYS)
+
+
+def obs_label(obs_config):
+    """Short name for the training observation condition, e.g. 'full' or 'partial2.0'."""
+    sense_range = obs_config.get("sense_range")
+    return "full" if sense_range is None else f"partial{sense_range:g}"
+
+
+def eval_condition_label(obs_config, train_obs_config=None):
+    """Short name for the eval sensor condition, e.g. 'clean' or 'noise0.1'."""
+    names = {"noise_std": "noise", "dropout_prob": "dropout", "failure_prob": "failure"}
+    parts = [f"{names[k]}{obs_config[k]:g}" for k in SENSOR_NOISE_KEYS
+             if obs_config.get(k, 0.0) > 0]
+    if train_obs_config is not None and \
+            obs_config.get("sense_range") != train_obs_config.get("sense_range"):
+        parts.insert(0, obs_label(obs_config))
+    return "_".join(parts) or "clean"
+
+
+def _run_episodes(venv, act, n_episodes, seed):
+    """Roll out n_episodes on a 1-env VecEnv; act(obs, state, starts) -> (action, state)."""
+    episodes = []
+    venv.seed(seed)
     obs = venv.reset()
-    lstm_states = None
-    episode_starts = np.ones((1,), dtype=bool)
-    ep_return, ep_cost, results = 0.0, 0.0, []
-    ep_had_collision, episodes_with_collision = False, 0
-    total_steps, cost_steps = 0, 0
-
-    while len(results) < n_episodes:
-        action, lstm_states = model.predict(
-            obs, state=lstm_states, episode_start=episode_starts, deterministic=True,
-        )
+    state, starts = None, np.ones((1,), dtype=bool)
+    ep = dict(ret=0.0, cost=0.0, contact_steps=0, goals=0)
+    while len(episodes) < n_episodes:
+        action, state = act(obs, state, starts)
         obs, rewards, dones, infos = venv.step(action)
-        step_cost = float(infos[0].get("cost", 0.0))
-        #TODO: needs to be adjusted for when other objects types are introduced
-        step_collision = float(infos[0]["cost_pillars"]) > 0
-        ep_return += float(rewards[0])
-        ep_cost += step_cost
-        total_steps += 1
-        if step_cost > 0:
-            cost_steps += 1
-        if step_collision:
-            ep_had_collision = True
-        episode_starts = dones
+        cost = float(infos[0].get("cost", 0.0))
+        ep["ret"] += float(rewards[0])
+        ep["cost"] += cost
+        ep["contact_steps"] += int(cost > 0)
+        ep["goals"] += int(bool(infos[0].get("goal_met", False)))
+        starts = dones
         if dones[0]:
-            results.append((ep_return, ep_cost))
-            episodes_with_collision += int(ep_had_collision)
-            print(
-                f"Episode {len(results)}: return = {ep_return:.2f}, "
-                f"cost = {ep_cost:.0f}, collision = {ep_had_collision}"
-            )
-            ep_return, ep_cost = 0.0, 0.0
-            ep_had_collision = False
-            episode_index += 1
-            if episode_index < n_episodes:
+            episodes.append(ep)
+            ep = dict(ret=0.0, cost=0.0, contact_steps=0, goals=0)
+            if len(episodes) < n_episodes:
                 # VecEnv auto-resets without a seed when an episode ends.
-                venv.seed(seed + episode_index)
+                venv.seed(seed + len(episodes))
                 obs = venv.reset()
-                episode_starts = np.ones((1,), dtype=bool)
+                state, starts = None, np.ones((1,), dtype=bool)
+    return episodes
 
-    returns, costs = zip(*results)
-    collision_rate = episodes_with_collision / len(results)
-    cost_step_rate = cost_steps / total_steps
-    print(
-        f"Mean return {np.mean(returns):.2f} | mean cost {np.mean(costs):.1f} | "
-        f"collision rate {collision_rate:.1%} | cost-positive step rate {cost_step_rate:.1%}"
+
+def _summarize(episodes):
+    arr = {k: np.array([e[k] for e in episodes], dtype=float) for k in episodes[0]}
+    return dict(
+        n_episodes=len(episodes),
+        return_mean=arr["ret"].mean(), return_std=arr["ret"].std(),
+        goals_mean=arr["goals"].mean(), goals_std=arr["goals"].std(),
+        cost_mean=arr["cost"].mean(), cost_std=arr["cost"].std(),
+        contact_steps_mean=arr["contact_steps"].mean(),
+        collision_rate=(arr["contact_steps"] > 0).mean(),
     )
-    venv.close()
-    return {
-        "mean_return": float(np.mean(returns)),
-        "mean_cost": float(np.mean(costs)),
-        "collision_rate": collision_rate,
-        "cost_step_rate": cost_step_rate,
-    }
+
+
+def append_results(results_csv, rows):
+    """Append result rows to a CSV, writing the header if the file is new."""
+    if not results_csv or not rows:
+        return
+    out_dir = os.path.dirname(results_csv)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    new_file = not os.path.exists(results_csv)
+    with open(results_csv, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        if new_file:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+def _evaluate_maps(build_venv, act, train_layout_seed, n_episodes, heldout_maps, seed):
+    """Evaluate on the training map and, optionally, on held-out maps.
+
+    Returns {"train": summary, "heldout": summary}. Held-out maps get one
+    episode each (deterministic policy + clean sensors -> episodes repeat).
+    """
+    maps = {"train": [(train_layout_seed, n_episodes)]}
+    if heldout_maps:
+        maps["heldout"] = [(HELDOUT_LAYOUT_SEED + i, 1) for i in range(heldout_maps)]
+    summaries = {}
+    for map_type, layouts in maps.items():
+        episodes = []
+        for layout_seed, n in layouts:
+            venv = build_venv(layout_seed)
+            try:
+                episodes += _run_episodes(venv, act, n, seed)
+            finally:
+                venv.close()
+        summaries[map_type] = dict(_summarize(episodes), n_maps=len(layouts))
+    return summaries
+
+
+def _print_summary(name, map_type, s):
+    print(
+        f"[{name} | {map_type} map x{s['n_maps']}, {s['n_episodes']} ep] "
+        f"goals {s['goals_mean']:.2f}±{s['goals_std']:.2f} | "
+        f"return {s['return_mean']:.2f} | cost {s['cost_mean']:.2f} | "
+        f"contact steps {s['contact_steps_mean']:.1f} | "
+        f"collision rate {s['collision_rate']:.0%}"
+    )
+
+
+def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=None, render=False,
+             obs_config=None, seed=1000, layout_seed=None, heldout_maps=0,
+             results_csv=None, eval_label=None, algo=None):
+    """Evaluate a saved policy; returns one result row per map type.
+
+    obs_config overrides the training observation config saved in
+    <save_path>_meta.json (e.g. add noise for a robustness test).
+    n_episodes defaults to 1 for clean sensors (the fixed map + deterministic
+    policy makes every episode identical) and 20 when the lidar is noisy.
+    Collision = at least one step with pillar contact (positive cost).
+    """
+    meta = load_meta(save_path)
+    algo = algo or meta.get("algo", "rppo")
+    train_obs_config = meta.get("obs_config", OBS_CONFIG)
+    obs_config = dict(train_obs_config, **(obs_config or {}))
+    if layout_seed is None:
+        layout_seed = meta.get("layout_seed", seed)
+    if n_episodes is None:
+        n_episodes = 20 if _is_stochastic(obs_config) else 1
+    eval_label = eval_label or eval_condition_label(obs_config, train_obs_config)
+    render_mode = "human" if render else None
+
+    model = ALGOS[algo].load(save_path, device="cpu")
+
+    def build_venv(map_seed):
+        venv = DummyVecEnv([make_env(seed=seed, layout_seed=map_seed,
+                                     obs_config=obs_config, render_mode=render_mode)])
+        venv = VecNormalize.load(save_path + "_vecnormalize.pkl", venv)
+        venv.training = False        # freeze normalization statistics
+        venv.norm_reward = False     # report raw rewards
+        return venv
+
+    def act(obs, state, starts):
+        return model.predict(obs, state=state, episode_start=starts, deterministic=True)
+
+    summaries = _evaluate_maps(build_venv, act, layout_seed, n_episodes,
+                               heldout_maps, seed)
+    name = meta.get("run_name") or os.path.basename(save_path)
+    rows = []
+    for map_type, s in summaries.items():
+        _print_summary(f"{name} {eval_label}", map_type, s)
+        rows.append(dict(
+            run_name=name, algo=algo, train_obs=meta.get("obs", obs_label(train_obs_config)),
+            seed=meta.get("seed", ""), eval_condition=eval_label, map=map_type,
+            timesteps=meta.get("total_timesteps", ""), **s,
+        ))
+    append_results(results_csv, rows)
+    return rows
+
+
+def evaluate_random(obs_config=None, layout_seed=0, n_episodes=20, heldout_maps=0,
+                    seed=1000, results_csv=None, eval_label=None):
+    """Uniform-random policy on the same maps/metrics, as a reference point."""
+    obs_config = dict(OBS_CONFIG, **(obs_config or {}))
+    eval_label = eval_label or eval_condition_label(obs_config)
+
+    current = {}   # action space of the venv currently being evaluated
+
+    def build_venv(map_seed):
+        venv = DummyVecEnv([make_env(seed=seed, layout_seed=map_seed,
+                                     obs_config=obs_config)])
+        venv.action_space.seed(seed)
+        current["space"] = venv.action_space
+        return venv
+
+    def act(obs, state, starts):
+        return np.array([current["space"].sample()]), None
+
+    summaries = _evaluate_maps(build_venv, act, layout_seed, n_episodes,
+                               heldout_maps, seed)
+    rows = []
+    for map_type, s in summaries.items():
+        _print_summary(f"random seed{layout_seed} {eval_label}", map_type, s)
+        rows.append(dict(
+            run_name=f"random_s{layout_seed}", algo="random",
+            train_obs=obs_label(obs_config), seed=layout_seed,
+            eval_condition=eval_label, map=map_type, timesteps=0, **s,
+        ))
+    append_results(results_csv, rows)
+    return rows
 
 
 if __name__ == "__main__":

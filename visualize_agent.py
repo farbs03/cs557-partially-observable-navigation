@@ -22,7 +22,10 @@ import matplotlib.pyplot as plt
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from sb3_contrib import RecurrentPPO
 
+import custom_goal_env
 from partial_lidar import make_env, OBS_CONFIG
+
+custom_goal_env.STRIP_SKYBOX = False   # keep the starry background in videos
 
 MODEL_PATH = "rppo_safety_goal"        # same save_path used in train()
 VIDEO_PATH = "agent_rollout.mp4"
