@@ -33,23 +33,43 @@ from sb3_contrib import RecurrentPPO
 
 from custom_goal_env import register_goal_env
 
-# ENV_ID = "SafetyPointGoal1-v0"   # Point agent, goal + 8 hazards + 1 vase
-# Custom layout (registered at import time so subprocess workers see it too):
-#pillar_pos=[(-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (0.0, 1.5), (-1.5, 0.0), (1.5, 0.0), (0.0, -1.5)]
-ENV_ID = register_goal_env("ObstacleGoal1", hazards=4, vases=1, pillars=4, gremlins=1,
-                           extents=2.0, lidar_bins=16, lidar_type="pseudo")
-
 # ---- Observability settings: these are your experimental knobs ------------
 FULL_OBS = dict(fov_deg=360.0, sense_range=None)
 PARTIAL_OBS = dict(
     fov_deg=360.0,         # full coverage around the agent
-    sense_range=1.0,       # only see objects closer than 1.0 m (max is 3.0)
+    sense_range=2.0,       # only see objects closer than 2.0 m (max is 3.0)
     noise_std=0.0,         # Gaussian noise on nonzero readings
     dropout_prob=0.0,      # chance each bin reads 0 on a given step
     failure_prob=0.0,      # chance all lidar bins read 0 on a given step
     lidar_keys=None,       # None = all lidars; e.g. ["goal_lidar"] for just the goal
 )
 OBS_CONFIG = PARTIAL_OBS
+
+# Cost is an indicator per obstacle category, so this penalizes each active
+# category once per step. The small step penalty favors reaching goals sooner.
+REWARD_CONFIG = dict(cost_penalty=1.0, time_penalty=0.001)
+
+
+class SafetyReward(gym.Wrapper):
+    """Penalize safety costs and time while preserving the task's goal reward."""
+
+    def __init__(self, env, cost_penalty=1.0, time_penalty=0.001):
+        super().__init__(env)
+        if not np.isfinite(cost_penalty) or cost_penalty < 0:
+            raise ValueError("cost_penalty must be finite and non-negative")
+        if not np.isfinite(time_penalty) or time_penalty < 0:
+            raise ValueError("time_penalty must be finite and non-negative")
+        self.cost_penalty = cost_penalty
+        self.time_penalty = time_penalty
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        shaped_reward = (
+            reward
+            - self.cost_penalty * float(info["cost"])
+            - self.time_penalty
+        )
+        return observation, shaped_reward, terminated, truncated, info
 
 
 class PartialLidar(gym.ObservationWrapper):
@@ -139,14 +159,26 @@ class PartialLidar(gym.ObservationWrapper):
 
 
 def make_env(rank=0, seed=0, obs_config=None, render_mode=None, **make_kwargs):
-    """make_kwargs go to safety_gymnasium.make, e.g. width, height, camera_name."""
+    """Create an env factory, registering its shared task seed in each worker."""
     def _init():
-        safe_env = safety_gymnasium.make(ENV_ID, render_mode=render_mode, **make_kwargs)
+        env_id = register_goal_env(
+            f"ObstacleSeed{seed}Goal1",
+            hazards=0,
+            vases=0,
+            pillars=4,
+            gremlins=0,
+            extents=2.0,
+            lidar_bins=16,
+            lidar_type="pseudo",
+            seed=seed,
+        )
+        safe_env = safety_gymnasium.make(env_id, render_mode=render_mode, **make_kwargs)
         task = safe_env.unwrapped.task
         space_dict = task.obs_info.obs_space_dict
         max_dist = task.lidar_conf.max_dist
 
         env = SafetyGymnasium2Gymnasium(safe_env)   # 5-tuple step; cost -> info["cost"]
+        env = SafetyReward(env, **REWARD_CONFIG)
         env = PartialLidar(env, space_dict, lidar_max_dist=max_dist,
                            seed=seed + rank, **(obs_config or {}))
         env.reset(seed=seed + rank)
@@ -184,7 +216,7 @@ def visualize_environment(n_steps=1000, seed=0):
 
 
 def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
-          save_path="rppo_safety_goal", lstm_hidden_size=128, obs_config=None,
+          save_path="rppo_safety_goal_shaped", lstm_hidden_size=128, obs_config=None,
           seed=None):
     obs_config = dict(OBS_CONFIG, **(obs_config or {}))
     env_seed = 0 if seed is None else seed
@@ -225,7 +257,7 @@ def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
     return save_path
 
 
-def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False,
+def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
              obs_config=None, seed=1000):
     """Evaluate the policy and report reward, cost, and cost-based collision rates.
 
@@ -300,5 +332,5 @@ def evaluate(save_path="rppo_safety_goal", n_episodes=5, render=False,
 if __name__ == "__main__":
     inspect_env()
     #visualize_environment()
-    path = train(total_timesteps=200_000)
+    path = train(total_timesteps=200_000, save_path="rppo_safety_goal_shaped")
     evaluate(path)
