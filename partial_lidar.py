@@ -47,7 +47,7 @@ OBS_CONFIG = PARTIAL_OBS
 
 # Cost is an indicator per obstacle category, so this penalizes each active
 # category once per step. The small step penalty favors reaching goals sooner.
-REWARD_CONFIG = dict(cost_penalty=1.0, time_penalty=0.001)
+REWARD_CONFIG = dict(cost_penalty=10.0, time_penalty=0.001)
 
 # The task layout seed is supplied separately from per-environment RNG seeds.
 GOAL_ENV_NAME = "ObstacleGoal1"

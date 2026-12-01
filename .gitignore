@@ -4,3 +4,4 @@ tensorboard_logs
 /.vscode
 *.pyc
 /tb_logs
+/models
