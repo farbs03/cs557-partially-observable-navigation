@@ -49,6 +49,9 @@ OBS_CONFIG = PARTIAL_OBS
 # category once per step. The small step penalty favors reaching goals sooner.
 REWARD_CONFIG = dict(cost_penalty=1.0, time_penalty=0.001)
 
+# The task layout seed is supplied separately from per-environment RNG seeds.
+GOAL_ENV_NAME = "ObstacleGoal1"
+
 
 class SafetyReward(gym.Wrapper):
     """Penalize safety costs and time while preserving the task's goal reward."""
@@ -158,19 +161,20 @@ class PartialLidar(gym.ObservationWrapper):
         return obs
 
 
-def make_env(rank=0, seed=0, obs_config=None, render_mode=None, **make_kwargs):
-    """Create an env factory, registering its shared task seed in each worker."""
+def make_env(rank=0, seed=0, layout_seed=None, obs_config=None, render_mode=None,
+             **make_kwargs):
+    """Create an env factory with a shared task layout and per-env RNG seeds."""
     def _init():
         env_id = register_goal_env(
-            f"ObstacleSeed{seed}Goal1",
+            GOAL_ENV_NAME,
             hazards=0,
             vases=0,
-            pillars=4,
+            pillars=20,
             gremlins=0,
             extents=2.0,
             lidar_bins=16,
             lidar_type="pseudo",
-            seed=seed,
+            seed=seed if layout_seed is None else layout_seed,
         )
         safe_env = safety_gymnasium.make(env_id, render_mode=render_mode, **make_kwargs)
         task = safe_env.unwrapped.task
@@ -217,11 +221,12 @@ def visualize_environment(n_steps=1000, seed=0):
 
 def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
           save_path="rppo_safety_goal_shaped", lstm_hidden_size=128, obs_config=None,
-          seed=None):
+          seed=None, layout_seed=None):
     obs_config = dict(OBS_CONFIG, **(obs_config or {}))
     env_seed = 0 if seed is None else seed
+    task_seed = env_seed if layout_seed is None else layout_seed
     env_fns = [
-        make_env(rank=i, seed=env_seed, obs_config=obs_config)
+        make_env(rank=i, seed=env_seed, layout_seed=task_seed, obs_config=obs_config)
         for i in range(n_envs)
     ]
     # SubprocVecEnv is faster but does not work from Jupyter on Windows.
@@ -258,7 +263,7 @@ def train(total_timesteps=1_000_000, n_envs=8, use_subproc=False,
 
 
 def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
-             obs_config=None, seed=1000):
+             obs_config=None, seed=1000, layout_seed=None):
     """Evaluate the policy and report reward, cost, and cost-based collision rates.
 
     A collision episode is one with at least one step where Safety-Gym reports
@@ -266,8 +271,10 @@ def evaluate(save_path="rppo_safety_goal_shaped", n_episodes=5, render=False,
     """
     render_mode = "human" if render else None
     obs_config = dict(OBS_CONFIG, **(obs_config or {}))
+    task_seed = seed if layout_seed is None else layout_seed
     venv = DummyVecEnv([
-        make_env(seed=seed, obs_config=obs_config, render_mode=render_mode)
+        make_env(seed=seed, layout_seed=task_seed, obs_config=obs_config,
+                 render_mode=render_mode)
     ])
     venv = VecNormalize.load(save_path + "_vecnormalize.pkl", venv)
     venv.training = False        # freeze normalization statistics

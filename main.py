@@ -67,12 +67,14 @@ def main():
         lstm_hidden_size=args.lstm_hidden_size,
         obs_config=obs_config,
         seed=seed,
+        layout_seed=seed,
     )
     evaluate(
         model_path,
         n_episodes=args.episodes,
         obs_config=obs_config,
         seed=eval_seed,
+        layout_seed=seed,
     )
 
 
