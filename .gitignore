@@ -3,3 +3,6 @@ saved_models
 tensorboard_logs
 /.vscode
 *.pyc
+runs
+logs
+tb_logs
